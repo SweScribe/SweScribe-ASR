@@ -15,7 +15,11 @@ dependencies = [
 
 # PyTorch and NeMo are intentionally NOT listed here. They are optional and need a
 # PyTorch build matched to the user's GPU driver, which `uv sync` can't detect.
-# The app installs them on demand with `uv pip install --torch-backend=auto`.
+# The app installs them on demand into their own environment (see nemo_worker.py), using
+# `uv pip install --torch-backend=auto`.
+
+[dependency-groups]
+build = ["pyinstaller"]
 
 [tool.uv]
 package = false

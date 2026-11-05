@@ -1,0 +1,45 @@
+name: Build Windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write  # needed to attach the zip to a release
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync --group build --python 3.12
+
+      - name: Build
+        run: uv run pyinstaller swescribe.spec --noconfirm
+
+      - name: Self-test the packaged app
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\SweScribe\SweScribe.exe -ArgumentList "--selftest","selftest.txt","--with-model" -Wait -PassThru
+          if (Test-Path selftest.txt) { Get-Content selftest.txt }
+          if ($p.ExitCode -ne 0) { throw "self-test failed (exit code $($p.ExitCode))" }
+
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive -Path dist\SweScribe -DestinationPath SweScribe-windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SweScribe-windows
+          path: SweScribe-windows.zip
+
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SweScribe-windows.zip

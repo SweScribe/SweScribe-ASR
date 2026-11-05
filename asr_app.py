@@ -1,14 +1,19 @@
 """Pianissimo transcriber: live microphone or audio-file speech-to-text, with an ONNX or NeMo engine.
 
 Run with:  uv run asr_app.py
+
+The NeMo engine lives in a separate environment (see "NeMo environment" below), so the app itself
+stays small and can be packaged with PyInstaller.
 """
 import importlib.util
+import io
 import json
 import math
 import os
 import queue
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -57,6 +62,7 @@ MODEL_SAMPLE_RATE = 16000
 LIVE_CHUNK_SECONDS = 4
 LIVE_OVERLAP_SECONDS = 0.75
 FILE_SEGMENT_SECONDS = 20  # long files are transcribed in pieces of this length
+NEMO_PYTHON = "3.12"  # Python version uv sets up for the NeMo environment (check what your NeMo release supports)
 
 ENGINE_NAMES = {"onnx": "ONNX", "nemo": "NeMo"}
 ENGINE_KEYS = list(ENGINE_NAMES)
@@ -184,17 +190,6 @@ def remove_overlap(previous: str, current: str) -> str:
     return current.strip()
 
 
-def hyp_text(result) -> str:
-    """NeMo returns different shapes depending on model type and version."""
-    if isinstance(result, tuple):
-        result = result[0]
-    if isinstance(result, (list, tuple)):
-        if not result:
-            return ""
-        result = result[0]
-    return str(getattr(result, "text", result)).strip()
-
-
 class StoppableThread(QThread):
     """QThread with a stop flag that run() loops are expected to poll."""
 
@@ -204,6 +199,69 @@ class StoppableThread(QThread):
 
     def stop(self):
         self._stop.set()
+
+
+# ----------------------------------------------------------------------------
+# NeMo environment (PyTorch + NeMo live in their own environment, outside the app)
+# ----------------------------------------------------------------------------
+NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}  # no console flashes
+
+
+def resource_path(name: str) -> Path:
+    """A file shipped next to the app: in the source folder, or inside a PyInstaller bundle."""
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / name
+
+
+def app_data_dir() -> Path:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return base / "SweScribe"
+
+
+def nemo_env_dir() -> Path:
+    return app_data_dir() / "nemo-env"
+
+
+def nemo_python() -> Path:
+    """Python of the NeMo environment. Developers can point SWESCRIBE_NEMO_PYTHON at an existing one."""
+    override = os.environ.get("SWESCRIBE_NEMO_PYTHON")
+    if override and Path(override).exists():
+        return Path(override)
+    env = nemo_env_dir()
+    return env / "Scripts" / "python.exe" if sys.platform == "win32" else env / "bin" / "python"
+
+
+def child_env() -> dict:
+    """Environment for the programs we start (uv, the NeMo worker)."""
+    env = os.environ.copy()
+    if getattr(sys, "frozen", False):  # a PyInstaller build changes the library search path for itself
+        original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        env.pop("LD_LIBRARY_PATH", None)
+        if original is not None:
+            env["LD_LIBRARY_PATH"] = original
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def read_frame(stream) -> dict | None:
+    """One length-prefixed JSON frame from the worker (None if the stream ended)."""
+    header = stream.read(4)
+    if len(header) < 4:
+        return None
+    size = struct.unpack("<I", header)[0]
+    body = stream.read(size)
+    return json.loads(body) if len(body) == size else None
+
+
+def log_tail(path: Path, chars: int = 1500) -> str:
+    try:
+        return path.read_bytes()[-chars:].decode("utf-8", "replace").strip()
+    except OSError:
+        return ""
 
 
 # ----------------------------------------------------------------------------
@@ -227,43 +285,39 @@ def check_onnx() -> EngineStatus:
     return EngineStatus("ok", "Ready · int8 model via ONNX Runtime.", "ONNX Runtime providers: " + ", ".join(providers))
 
 
-def check_nemo() -> EngineStatus:
+def nemo_status(info: dict, has_driver: bool) -> EngineStatus:
+    """Turn the report of `nemo_worker.py --check` (made inside the NeMo environment) into a status."""
     install_hint = "Click the install button to set it up automatically (PyTorch is matched to your GPU driver)."
-    if importlib.util.find_spec("torch") is None:
+    if info.get("torch_missing"):
         return EngineStatus("error", "PyTorch is not installed.", install_hint, fix="install")
-    if importlib.util.find_spec("nemo") is None:
-        return EngineStatus("error", "NVIDIA NeMo is not installed.", install_hint, fix="install")
-    try:
-        import torch
-    except Exception as exc:  # noqa: BLE001
+    if info.get("torch_error"):
         return EngineStatus(
             "error",
-            f"PyTorch failed to import: {type(exc).__name__}: {exc}",
-            "A broken PyTorch/CUDA install is the usual cause. Reinstall PyTorch from pytorch.org.",
+            f"PyTorch failed to import: {info['torch_error']}",
+            f"A broken PyTorch/CUDA install is the usual cause. Delete the folder {nemo_env_dir()} and install again.",
         )
-    try:
-        from nemo.collections.asr.models import ASRModel  # noqa: F401
-    except Exception as exc:  # noqa: BLE001
+    if info.get("nemo_missing"):
+        return EngineStatus("error", "NVIDIA NeMo is not installed.", install_hint, fix="install")
+    if info.get("nemo_error"):
         return EngineStatus(
             "error",
-            f"NeMo is installed but failed to import: {type(exc).__name__}: {exc}",
-            "This is usually a version conflict between torch, numpy and nemo_toolkit.",
+            f"NeMo is installed but failed to import: {info['nemo_error']}",
+            f"This is usually a version conflict. Delete the folder {nemo_env_dir()} and install again.",
         )
 
-    if torch.cuda.is_available():
+    if info.get("cuda_ok"):
         return EngineStatus(
             "ok",
-            f"Ready · GPU: {torch.cuda.get_device_name(0)}",
-            f"PyTorch {torch.__version__}, CUDA {torch.version.cuda}",
+            f"Ready · GPU: {info.get('gpu')}",
+            f"PyTorch {info.get('torch')}, CUDA {info.get('cuda_build')}",
         )
 
     # No usable GPU: work out why, then fall back to CPU.
-    cuda_build = torch.version.cuda
-    has_driver = shutil.which("nvidia-smi") is not None
+    cuda_build = info.get("cuda_build")
     fix = ""
     if cuda_build is None and has_driver:
         reason = (
-            "An NVIDIA driver was found, but your PyTorch is a CPU-only build. "
+            "An NVIDIA driver was found, but PyTorch is a CPU-only build. "
             "Click the button to switch to the GPU build that matches your driver."
         )
         fix = "reinstall_torch"
@@ -285,11 +339,38 @@ def check_nemo() -> EngineStatus:
     return EngineStatus("warn", "Works, but on CPU only (slower).", reason, fix=fix)
 
 
+def check_nemo() -> EngineStatus:
+    python = nemo_python()
+    if not python.exists():
+        return EngineStatus(
+            "error",
+            "NeMo is not installed.",
+            "Click the install button to set it up automatically (a few GB; PyTorch is matched to your GPU driver).",
+            fix="install",
+        )
+    cmd = [str(python), str(resource_path("nemo_worker.py")), "--check"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=180, env=child_env(), **NO_WINDOW)
+        info = read_frame(io.BytesIO(proc.stdout))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return EngineStatus("error", f"Could not check NeMo: {type(exc).__name__}: {exc}", f"Delete {nemo_env_dir()} and install again.")
+    if info is None:
+        detail = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or ["no output"]
+        return EngineStatus("error", "The NeMo environment does not respond.", f"{detail[0]} · Delete {nemo_env_dir()} and install again.")
+    return nemo_status(info, has_driver=shutil.which("nvidia-smi") is not None)
+
+
 class EngineChecker(QThread):
     result = Signal(str, object)
 
+    def __init__(self, keys=ENGINE_KEYS, parent=None):
+        super().__init__(parent)
+        self.keys = keys
+
     def run(self):
-        for key, check in (("onnx", check_onnx), ("nemo", check_nemo)):
+        checks = {"onnx": check_onnx, "nemo": check_nemo}
+        for key in self.keys:
+            check = checks[key]
             try:
                 status = check()
             except Exception as exc:  # noqa: BLE001
@@ -301,31 +382,39 @@ class EngineChecker(QThread):
 # Engines: one-click install of PyTorch + NeMo (via uv)
 # ----------------------------------------------------------------------------
 def find_uv() -> str | None:
+    bundled = resource_path("uv.exe" if sys.platform == "win32" else "uv")  # shipped inside the packaged app
+    if bundled.exists():
+        return str(bundled)
     # `uv run` exports the path of the uv binary in $UV; otherwise look on PATH.
     return os.environ.get("UV") or shutil.which("uv")
 
 
 def install_commands(fix: str, uv: str) -> list[list[str]]:
-    """uv commands that install into the environment this app is running in.
+    """uv commands that set up (or repair) the NeMo environment.
 
     --torch-backend=auto makes uv look at the NVIDIA driver and pick the matching
     PyTorch build (CUDA version, or CPU if there is no usable GPU). It only exists
     in the `uv pip` interface, which is why we don't use `uv sync` for this.
     """
-    base = [uv, "pip", "install", "--python", sys.executable, "--torch-backend=auto"]
+    python = nemo_python()
+    base = [uv, "pip", "install", "--python", str(python), "--torch-backend=auto"]
     if fix == "reinstall_torch":
-        family = [n for n in ("torch", "torchaudio", "torchvision") if n == "torch" or importlib.util.find_spec(n)]
-        reinstall = [arg for n in family for arg in ("--reinstall-package", n)]
-        return [base + reinstall + family]
+        names = ("torch", "torchaudio", "torchvision")
+        return [base + [arg for n in names for arg in ("--reinstall-package", n)] + list(names)]
+    cmds = []
+    if not python.exists():
+        cmds.append([uv, "venv", "--python", NEMO_PYTHON, str(nemo_env_dir())])  # uv downloads Python if needed
     # torch first, so NeMo's own dependency on it is already satisfied by the right build
-    return [base + ["torch"], base + ["nemo_toolkit[asr]"]]
+    return cmds + [base + ["torch"], base + ["nemo_toolkit[asr]"]]
 
 
 def run_commands(cmds, on_line, should_stop) -> int:
     """Run commands in order, streaming output lines. 0 = ok, -1 = cancelled, else exit code."""
     for cmd in cmds:
         on_line("$ " + " ".join(cmd))
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=child_env(), **NO_WINDOW
+        )
         for line in proc.stdout:
             on_line(line.rstrip())
             if should_stop():
@@ -358,7 +447,7 @@ class InstallThread(StoppableThread):
 class InstallDialog(QDialog):
     def __init__(self, parent, cmds):
         super().__init__(parent)
-        self.setWindowTitle("Installing packages")
+        self.setWindowTitle("Installing NeMo")
         self.resize(720, 420)
         self.success = False
 
@@ -400,7 +489,7 @@ class InstallDialog(QDialog):
         self.btn.setText("Close")
         self.success = code == 0
         if code == 0:
-            self.status.setText("Done. The app needs a restart to start using the new packages.")
+            self.status.setText("Done. NeMo is ready to use.")
         elif code == -1:
             self.status.setText("Cancelled. Nothing is guaranteed to be fully installed; you can try again.")
         else:
@@ -427,18 +516,44 @@ class OnnxRecognizer:
 
 
 class NemoRecognizer:
-    def __init__(self, model, torch_module, device):
-        self.model = model
-        self.torch = torch_module
-        self.label = f"NeMo ({'GPU' if device.type == 'cuda' else 'CPU'})"
+    """Client for nemo_worker.py, which runs in the NeMo environment and keeps the model loaded."""
+
+    def __init__(self, proc, device: str, log_path: Path):
+        self.proc = proc
+        self.log_path = log_path
+        self.label = f"NeMo ({'GPU' if device == 'cuda' else 'CPU'})"
+        self.lock = threading.Lock()
+
+    @property
+    def alive(self) -> bool:
+        return self.proc.poll() is None
 
     def transcribe(self, audio_16k: np.ndarray) -> str:
         if len(audio_16k) == 0:
             return ""
-        audio = np.clip(audio_16k, -1.0, 1.0).astype(np.float32, copy=False)
-        with self.torch.inference_mode():
-            result = self.model.transcribe(audio=[audio], batch_size=1, return_hypotheses=True)
-        return hyp_text(result)
+        data = np.clip(audio_16k, -1.0, 1.0).astype(np.float32).tobytes()
+        with self.lock:
+            try:
+                self.proc.stdin.write(struct.pack("<I", len(data)) + data)
+                self.proc.stdin.flush()
+                reply = read_frame(self.proc.stdout)
+            except (OSError, ValueError):
+                reply = None
+        if reply is None:
+            raise RuntimeError("The NeMo process stopped unexpectedly.\n" + log_tail(self.log_path))
+        if "error" in reply:
+            raise RuntimeError(reply["error"])
+        return reply["text"].strip()
+
+    def close(self):
+        try:
+            self.proc.stdin.close()  # the worker quits when its input ends
+        except OSError:
+            pass
+        try:
+            self.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
 
 
 def load_onnx() -> OnnxRecognizer:
@@ -448,12 +563,22 @@ def load_onnx() -> OnnxRecognizer:
 
 
 def load_nemo() -> NemoRecognizer:
-    import torch
-    from nemo.collections.asr.models import ASRModel
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = ASRModel.from_pretrained(model_name=NEMO_MODEL_NAME, map_location=device).eval()
-    return NemoRecognizer(model, torch, device)
+    python = nemo_python()
+    if not python.exists():
+        raise RuntimeError("NeMo is not installed.")
+    log_path = app_data_dir() / "nemo-worker.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [str(python), str(resource_path("nemo_worker.py")), "--serve", NEMO_MODEL_NAME]
+    with open(log_path, "wb") as log:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=child_env(), **NO_WINDOW
+        )
+    reply = read_frame(proc.stdout)  # blocks until the model is loaded (this runs in the loader thread)
+    if reply is None or "error" in reply:
+        message = reply["error"] if reply else "The NeMo process exited while loading.\n" + log_tail(log_path)
+        proc.kill()
+        raise RuntimeError(message)
+    return NemoRecognizer(proc, reply.get("device", "cpu"), log_path)
 
 
 # ----------------------------------------------------------------------------
@@ -1383,14 +1508,25 @@ class MainWindow(QMainWindow):
                 "`uv run asr_app.py`, or install uv from https://docs.astral.sh/uv/.",
             )
             return
+        python, env = nemo_python(), nemo_env_dir()
+        if not python.exists() and env.exists():
+            shutil.rmtree(env, ignore_errors=True)  # a half-made environment would make `uv venv` refuse
         dlg = InstallDialog(self, install_commands(self.nemo_fix, uv))
         dlg.exec()
         if dlg.success:
-            reply = QMessageBox.question(
-                self, "Restart needed", "The packages were installed. Restart the app now to start using them?"
-            )
-            if reply == QMessageBox.Yes:
-                os.execv(sys.executable, [sys.executable, *sys.argv])
+            self.recheck_nemo()
+
+    def recheck_nemo(self):
+        """Run the NeMo availability check again (after installing, or to retry)."""
+        old = self.recognizers.pop("nemo", None)
+        if old is not None:
+            old.close()  # a reinstall must not leave a worker holding the old PyTorch
+        self.statuses.pop("nemo", None)
+        self.refresh_engine_info()
+        self.update_controls()
+        self.checker = EngineChecker(("nemo",))
+        self.checker.result.connect(self.on_engine_checked)
+        self.checker.start()
 
     def on_engine_checked(self, key: str, status: EngineStatus):
         self.statuses[key] = status
@@ -1409,6 +1545,8 @@ class MainWindow(QMainWindow):
         """Make the selected engine ready: use the cached model, load it, or explain why not."""
         key = self.engine_key
         st = self.statuses.get(key)
+        if key in self.recognizers and not getattr(self.recognizers[key], "alive", True):
+            del self.recognizers[key]  # e.g. the NeMo process crashed: load it again
         if self.loading:
             pass
         elif key in self.recognizers:
@@ -1587,6 +1725,9 @@ class MainWindow(QMainWindow):
 
     # ---- shutdown ---------------------------------------------------------
     def closeEvent(self, event):
+        for rec in self.recognizers.values():
+            if hasattr(rec, "close"):
+                rec.close()
         for t in (self.live_worker, self.file_worker, self.checker, self.loader):
             if t and t.isRunning():
                 if hasattr(t, "stop"):
@@ -1597,7 +1738,46 @@ class MainWindow(QMainWindow):
         event.accept()
 
 
+def selftest(argv: list[str]) -> int:
+    """`--selftest [report.txt] [--with-model]`: check that a packaged build has everything it needs."""
+    paths = [a for a in argv[1:] if not a.startswith("--")]
+    lines, failed = [], False
+
+    def step(name, fn):
+        nonlocal failed
+        try:
+            lines.append(f"ok    {name}: {fn()}")
+        except Exception as exc:  # noqa: BLE001
+            failed = True
+            lines.append(f"FAIL  {name}: {type(exc).__name__}: {exc}")
+
+    def onnx():
+        status = check_onnx()
+        if status.level == "error":
+            raise RuntimeError(status.summary)
+        return status.details
+
+    def exists(path):
+        if not path or not Path(path).exists():
+            raise FileNotFoundError(path)
+        return path
+
+    step("onnx engine", onnx)
+    step("audio libraries", lambda: f"{sd.get_portaudio_version()[1]}, libsndfile {sf.__libsndfile_version__}")
+    step("nemo worker script", lambda: exists(resource_path("nemo_worker.py")))
+    step("uv", lambda: exists(find_uv()))
+    if "--with-model" in argv:
+        step("onnx model", lambda: repr(load_onnx().transcribe(np.zeros(MODEL_SAMPLE_RATE, dtype=np.float32))))
+    report = "\n".join(lines) + "\n"
+    if paths:
+        Path(paths[0]).write_text(report, encoding="utf-8")  # a windowed exe has no console to print to
+    print(report, end="")
+    return 1 if failed else 0
+
+
 def main():
+    if "--selftest" in sys.argv:
+        sys.exit(selftest(sys.argv))
     app = QApplication(sys.argv)
     win = MainWindow()
     win.show()

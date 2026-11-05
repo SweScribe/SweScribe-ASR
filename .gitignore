@@ -6,3 +6,5 @@ __pycache__/
 # Saved transcripts
 transcript_*.txt
 transcription.txt
+build/
+dist/
