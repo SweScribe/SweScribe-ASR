@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import threading
+import traceback
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -1749,7 +1750,7 @@ def selftest(argv: list[str]) -> int:
             lines.append(f"ok    {name}: {fn()}")
         except Exception as exc:  # noqa: BLE001
             failed = True
-            lines.append(f"FAIL  {name}: {type(exc).__name__}: {exc}")
+            lines.append(f"FAIL  {name}: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
 
     def onnx():
         status = check_onnx()
@@ -1781,6 +1782,8 @@ def ensure_std_streams():
     for name in ("stdout", "stderr"):
         if getattr(sys, name) is None:
             setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+        if getattr(sys, f"__{name}__") is None:  # some libraries use these instead
+            setattr(sys, f"__{name}__", getattr(sys, name))
 
 
 def main():
