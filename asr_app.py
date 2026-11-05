@@ -14,6 +14,7 @@ import sys
 import threading
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from html import escape
 from pathlib import Path
 from string import Template
@@ -21,7 +22,6 @@ from string import Template
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
-from scipy.signal import resample_poly
 
 from PySide6.QtCore import QEasingCurve, QRectF, QSettings, Qt, QThread, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
@@ -101,6 +101,39 @@ def fmt_time(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+@lru_cache(maxsize=8)
+def _resample_filter(up: int, down: int):
+    """Low-pass filter for rational resampling, split into `up` phases: table[p, j] = h[p + j * up]."""
+    half = 10 * max(up, down)
+    m = np.arange(2 * half + 1) - half
+    cutoff = 1.0 / max(up, down)
+    h = cutoff * np.sinc(cutoff * m) * np.kaiser(2 * half + 1, 5.0)  # Kaiser-windowed sinc
+    h *= up / h.sum()
+    taps = -(-(2 * half + 1) // up)
+    table = np.zeros(taps * up)
+    table[: len(h)] = h
+    return half, taps, np.ascontiguousarray(table.reshape(taps, up).T)
+
+
+def resample_poly(x: np.ndarray, up: int, down: int, block: int = 16384) -> np.ndarray:
+    """Polyphase resampling by up/down (the same filter design as scipy.signal.resample_poly,
+    in plain numpy so the app doesn't need to ship scipy)."""
+    n_in = len(x)
+    n_out = -(-n_in * up // down)
+    if n_out == 0:
+        return np.zeros(0, dtype=np.float32)
+    half, taps, table = _resample_filter(up, down)
+    k_last = ((n_out - 1) * down + half) // up
+    padded = np.concatenate([np.zeros(taps - 1, np.float32), x, np.zeros(max(0, k_last - (n_in - 1)), np.float32)])
+    offsets = np.arange(taps)
+    out = np.empty(n_out, dtype=np.float32)
+    for start in range(0, n_out, block):
+        t = np.arange(start, min(start + block, n_out), dtype=np.int64) * down + half
+        idx = (t // up + (taps - 1))[:, None] - offsets
+        out[start : start + len(t)] = np.einsum("ij,ij->i", padded[idx], table[t % up])
+    return out
+
+
 def to_model_rate(audio: np.ndarray, sample_rate: int) -> np.ndarray:
     """Convert to mono float32 at 16 kHz."""
     if audio.ndim > 1:
@@ -108,7 +141,7 @@ def to_model_rate(audio: np.ndarray, sample_rate: int) -> np.ndarray:
     audio = audio.astype(np.float32, copy=False)
     if sample_rate != MODEL_SAMPLE_RATE:
         g = math.gcd(MODEL_SAMPLE_RATE, int(sample_rate))
-        audio = resample_poly(audio, MODEL_SAMPLE_RATE // g, int(sample_rate) // g).astype(np.float32)
+        audio = resample_poly(audio, MODEL_SAMPLE_RATE // g, int(sample_rate) // g)
     return audio
 
 

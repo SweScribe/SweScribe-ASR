@@ -4,9 +4,8 @@ version = "0.1.0"
 description = "Swedish speech-to-text: live microphone or audio files, ONNX or NeMo"
 requires-python = ">=3.10"  # NeMo may need a narrower range; set it to what your NeMo version supports
 dependencies = [
-    "pyside6",
+    "pyside6-essentials",  # just QtCore/Gui/Widgets; the full "pyside6" adds hundreds of MB we don't use
     "numpy",
-    "scipy",
     "sounddevice",
     "soundfile",
     "onnx-asr",
