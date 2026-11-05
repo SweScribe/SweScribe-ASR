@@ -1775,7 +1775,16 @@ def selftest(argv: list[str]) -> int:
     return 1 if failed else 0
 
 
+def ensure_std_streams():
+    """A windowed (no console) PyInstaller app has sys.stdout/sys.stderr = None, which crashes libraries
+    that print, such as the model download's progress bar."""
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+
+
 def main():
+    ensure_std_streams()
     if "--selftest" in sys.argv:
         sys.exit(selftest(sys.argv))
     app = QApplication(sys.argv)
