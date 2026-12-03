@@ -8,3 +8,4 @@ transcript_*.txt
 transcription.txt
 build/
 dist/
+licenses_extra/

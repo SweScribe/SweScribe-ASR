@@ -29,7 +29,7 @@ import numpy as np
 import sounddevice as sd
 import soundfile as sf
 
-from PySide6.QtCore import QEasingCurve, QRectF, QSettings, Qt, QThread, QVariantAnimation, Signal
+from PySide6.QtCore import QEasingCurve, QRectF, QSettings, Qt, QThread, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
     QTextEdit,
@@ -453,11 +454,10 @@ class InstallDialog(QDialog):
         self.success = False
 
         lay = QVBoxLayout(self)
-        self.status = QLabel(
+        self.status = WrappedLabel(
             "Installing… this can take several minutes and download a few GB. "
             "You can keep this window open while it works."
         )
-        self.status.setWordWrap(True)
         lay.addWidget(self.status)
         self.bar = QProgressBar()
         self.bar.setRange(0, 0)  # busy indicator
@@ -471,9 +471,23 @@ class InstallDialog(QDialog):
         lay.addWidget(self.btn, alignment=Qt.AlignRight)
 
         self.worker = InstallThread(cmds, self)
-        self.worker.line.connect(self.log.appendPlainText)
+        self.lines: list[str] = []
+        self.worker.line.connect(self.on_line)
         self.worker.done.connect(self.on_done)
         self.worker.start()
+
+    def on_line(self, line: str):
+        self.lines.append(line)
+        self.log.appendPlainText(line)
+
+    def save_log(self) -> Path | None:
+        path = app_data_dir() / "install.log"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("\n".join(self.lines) + "\n", encoding="utf-8")
+        except OSError:
+            return None
+        return path
 
     def on_button(self):
         if self.worker.isRunning():
@@ -489,12 +503,15 @@ class InstallDialog(QDialog):
         self.btn.setEnabled(True)
         self.btn.setText("Close")
         self.success = code == 0
+        log_path = self.save_log()
         if code == 0:
             self.status.setText("Done. NeMo is ready to use.")
         elif code == -1:
             self.status.setText("Cancelled. Nothing is guaranteed to be fully installed; you can try again.")
         else:
-            self.status.setText(f"Install failed (exit code {code}). See the log below for details.")
+            tail = " | ".join([line for line in self.lines if line.strip()][-3:])
+            where = f" The full log is saved in {log_path}." if log_path else ""
+            self.status.setText(f"Install failed (exit code {code}). Last output: {tail}.{where}")
 
     def reject(self):
         if self.worker.isRunning():
@@ -603,7 +620,6 @@ class ModelLoader(QThread):
 
 class LiveWorker(StoppableThread):
     segment = Signal(float, float, str)  # start, end, text
-    level = Signal(float)
     failed = Signal(str)
 
     def __init__(self, recognizer, device_index, sensitivity=DEFAULT_SENSITIVITY, parent=None):
@@ -611,6 +627,13 @@ class LiveWorker(StoppableThread):
         self.recognizer = recognizer
         self.device_index = device_index
         self.sensitivity = sensitivity  # 0..100; the UI may change it while we run
+        self._level = 0.0
+
+    def take_level(self) -> float:
+        """Loudest sound since the last call. The audio callback keeps this up to date even while a chunk
+        is being transcribed, so the level meter doesn't freeze."""
+        level, self._level = self._level, 0.0
+        return level
 
     def run(self):
         try:
@@ -618,7 +641,9 @@ class LiveWorker(StoppableThread):
             audio_q: queue.Queue = queue.Queue()
 
             def callback(indata, frames, time_info, status):
-                audio_q.put(indata[:, 0].copy())
+                block = indata[:, 0]
+                self._level = max(self._level, float(np.sqrt(np.mean(block**2))))
+                audio_q.put(block.copy())
 
             chunk = int(rate * LIVE_CHUNK_SECONDS)
             step = chunk - int(rate * LIVE_OVERLAP_SECONDS)
@@ -640,7 +665,6 @@ class LiveWorker(StoppableThread):
                         data = audio_q.get(timeout=0.2)
                     except queue.Empty:
                         continue
-                    self.level.emit(float(np.sqrt(np.mean(data**2))))
                     parts.append(data)
                     have += len(data)
                     if have < chunk:
@@ -859,6 +883,11 @@ ENGINE_DESCRIPTIONS = {
         "needs PyTorch and NeMo (several GB). Best for long recordings and when accuracy matters most."
     ),
 }
+if sys.platform == "win32":
+    ENGINE_DESCRIPTIONS["nemo"] += (
+        " Note: NVIDIA does not officially support NeMo on Windows, so installing it here may fail. "
+        "ONNX is the recommended engine on Windows."
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -871,6 +900,7 @@ class SegmentedControl(QWidget):
 
     def __init__(self, labels):
         super().__init__()
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(5, 5, 5, 5)
         lay.setSpacing(4)
@@ -1038,6 +1068,49 @@ class DropLabel(QLabel):
             self.fileDropped.emit(urls[0].toLocalFile())
 
 
+class WrappedLabel(QLabel):
+    """Word-wrapped label that always reserves the height its wrapped text needs.
+    Qt layouts size wrapped labels for a different width than they end up with, which clips the text."""
+
+    def __init__(self, text: str = ""):
+        super().__init__(text)
+        self.setWordWrap(True)
+
+    def _fit(self):
+        height = self.heightForWidth(self.width())
+        if height > 0 and height != self.minimumHeight():
+            self.setMinimumHeight(height)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+    def setText(self, text: str):
+        super().setText(text)
+        self._fit()
+
+
+class LicensesDialog(QDialog):
+    """Shows THIRD_PARTY_NOTICES.md: the models and software SweScribe uses, and their licenses."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("License notices")
+        self.resize(780, 560)
+        lay = QVBoxLayout(self)
+        text = QPlainTextEdit()
+        text.setReadOnly(True)
+        try:
+            content = resource_path("THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+        except OSError:
+            content = "THIRD_PARTY_NOTICES.md was not found next to the app."
+        text.setPlainText(content)
+        lay.addWidget(text, stretch=1)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        lay.addWidget(close, alignment=Qt.AlignRight)
+
+
 class EngineCard(QFrame):
     """Name, description and availability of one engine; the active engine gets an accent border."""
 
@@ -1059,13 +1132,10 @@ class EngineCard(QFrame):
             self.button.setVisible(False)
             top.addWidget(self.button)
         lay.addLayout(top)
-        desc = QLabel(description)
-        desc.setWordWrap(True)
-        lay.addWidget(desc)
-        self.status = QLabel()
+        lay.addWidget(WrappedLabel(description))
+        self.status = WrappedLabel()
         self.status.setObjectName("engineinfo")
         self.status.setTextFormat(Qt.RichText)
-        self.status.setWordWrap(True)
         lay.addWidget(self.status)
 
     def set_active(self, active: bool):
@@ -1098,6 +1168,9 @@ class MainWindow(QMainWindow):
         self.theme_mode, self.theme_custom = load_theme(self.settings.value("theme", ""))
         self.meters: list[LevelMeter] = []
         self.segs: list[SegmentedControl] = []
+        self.level_timer = QTimer(self)  # moves the level meter while listening
+        self.level_timer.setInterval(50)
+        self.level_timer.timeout.connect(self.poll_level)
 
         root = QWidget()
         root.setObjectName("root")
@@ -1207,8 +1280,7 @@ class MainWindow(QMainWindow):
     def _build_live_page(self) -> QWidget:
         page, lay = self._page()
         row = QHBoxLayout()
-        self.mic_caption = QLabel()
-        self.mic_caption.setWordWrap(True)
+        self.mic_caption = WrappedLabel()
         row.addWidget(self.mic_caption, stretch=1)
         self.btn_start = QPushButton("Start listening")
         self.btn_start.setObjectName("primary")
@@ -1221,12 +1293,11 @@ class MainWindow(QMainWindow):
         self.meters.append(meter)
         lay.addWidget(meter)
 
-        hint = QLabel(
+        hint = WrappedLabel(
             f"Audio is transcribed in {LIVE_CHUNK_SECONDS}-second chunks, so text appears a few seconds after "
             "you speak. Choose the microphone and filter out background noise under Settings → Microphone."
         )
         hint.setObjectName("subtitle")
-        hint.setWordWrap(True)
         lay.addWidget(hint)
         return page
 
@@ -1259,12 +1330,13 @@ class MainWindow(QMainWindow):
 
     def _build_settings_page(self) -> QWidget:
         page, lay = self._page(14)
-        self.sub_seg = self._segmented(["Microphone", "General", "Customization"])
+        self.sub_seg = self._segmented(["Microphone", "General", "Customization", "About"])
         lay.addWidget(self.sub_seg, alignment=Qt.AlignLeft)
         self.sub_stack = QStackedWidget()
         self.sub_stack.addWidget(self._build_mic_page())
         self.sub_stack.addWidget(self._build_general_page())
         self.sub_stack.addWidget(self._build_custom_page())
+        self.sub_stack.addWidget(self._build_about_page())
         self.sub_seg.changed.connect(self.sub_stack.setCurrentIndex)
         lay.addWidget(self._card(self.sub_stack))
         lay.addStretch()
@@ -1301,13 +1373,13 @@ class MainWindow(QMainWindow):
         self.meters.append(meter)
         lay.addWidget(meter)
 
-        hint = QLabel(
+        hint = WrappedLabel(
             "Sound that stays left of the orange marker is ignored. If background noise is being transcribed, "
             "move the slider left until the noise turns grey. The level shows while you are listening."
         )
         hint.setObjectName("subtitle")
-        hint.setWordWrap(True)
         lay.addWidget(hint)
+        lay.addStretch()
         return page
 
     def _build_general_page(self) -> QWidget:
@@ -1327,6 +1399,7 @@ class MainWindow(QMainWindow):
         self.btn_fix.clicked.connect(self.start_install)
         for card in self.cards.values():
             lay.addWidget(card)
+        lay.addStretch()
         self.engine_seg.set_current(ENGINE_KEYS.index(self.engine_key), animate=False)
         self.engine_seg.changed.connect(self.on_engine_clicked)
         return page
@@ -1371,6 +1444,31 @@ class MainWindow(QMainWindow):
         note.setObjectName("subtitle")
         bottom.addWidget(note, stretch=1)
         lay.addLayout(bottom)
+        lay.addStretch()
+        return page
+
+    def _build_about_page(self) -> QWidget:
+        page, lay = self._page(10)
+        title = QLabel("SweScribe")
+        title.setObjectName("cardtitle")
+        lay.addWidget(title)
+        lay.addWidget(
+            WrappedLabel(
+                "Swedish speech-to-text that runs entirely on your computer. It uses Pianissimo by Klang, which is "
+                "fine-tuned from NVIDIA Parakeet TDT 0.6B v3. Both models are released under the CC BY 4.0 license."
+            )
+        )
+        notice = WrappedLabel(
+            "The app also uses open-source software, such as Qt for Python (LGPL), ONNX Runtime and NumPy. "
+            "Their licenses are listed in the notices."
+        )
+        notice.setObjectName("subtitle")
+        lay.addWidget(notice)
+        self.btn_licenses = QPushButton("View license notices")
+        self.btn_licenses.setCursor(Qt.PointingHandCursor)
+        self.btn_licenses.clicked.connect(lambda: LicensesDialog(self).exec())
+        lay.addWidget(self.btn_licenses, alignment=Qt.AlignLeft)
+        lay.addStretch()
         return page
 
     # ---- theme ------------------------------------------------------------
@@ -1625,8 +1723,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No microphone", "No input device available.")
             return
         self.live_worker = LiveWorker(self.recognizer, device, self.sensitivity.value())
-        self.live_worker.level.connect(self.on_level)
+        self.level_timer.start()
         self._launch(self.live_worker, f"Live microphone ({self.device_combo.currentText()})", "● Listening", "live")
+
+    def poll_level(self):
+        if self.live_worker is not None and self.live_on:
+            self.on_level(self.live_worker.take_level())
 
     def on_level(self, rms: float):
         level = rms_to_meter(rms)
@@ -1675,6 +1777,7 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "Error", msg)
 
     def on_worker_finished(self):
+        self.level_timer.stop()
         for meter in self.meters:
             meter.reset()
         self.set_status(self.ready_text(), "ready")
@@ -1767,6 +1870,16 @@ def selftest(argv: list[str]) -> int:
     step("audio libraries", lambda: f"{sd.get_portaudio_version()[1]}, libsndfile {sf.__libsndfile_version__}")
     step("nemo worker script", lambda: exists(resource_path("nemo_worker.py")))
     step("uv", lambda: exists(find_uv()))
+    step("license notices", lambda: exists(resource_path("THIRD_PARTY_NOTICES.md")))
+    if getattr(sys, "frozen", False):
+
+        def license_texts():
+            files = [f for f in resource_path("licenses").rglob("*") if f.is_file()]
+            if not files:
+                raise FileNotFoundError("no files in the licenses folder")
+            return f"{len(files)} files"
+
+        step("license texts", license_texts)
     if "--with-model" in argv:
         step("onnx model", lambda: repr(load_onnx().transcribe(np.zeros(MODEL_SAMPLE_RATE, dtype=np.float32))))
     report = "\n".join(lines) + "\n"

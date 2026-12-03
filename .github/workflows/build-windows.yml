@@ -19,6 +19,13 @@ jobs:
       - name: Install dependencies
         run: uv sync --group build --python 3.12
 
+      - name: Fetch license texts for bundled tools
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force licenses_extra\uv | Out-Null
+          Invoke-WebRequest https://raw.githubusercontent.com/astral-sh/uv/main/LICENSE-MIT -OutFile licenses_extra\uv\LICENSE-MIT
+          Invoke-WebRequest https://raw.githubusercontent.com/astral-sh/uv/main/LICENSE-APACHE -OutFile licenses_extra\uv\LICENSE-APACHE
+
       - name: Build
         run: uv run pyinstaller swescribe.spec --noconfirm
 

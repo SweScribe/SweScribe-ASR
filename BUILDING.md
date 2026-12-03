@@ -26,3 +26,10 @@ Locally on Windows: `uv sync --group build` then `uv run pyinstaller swescribe.s
 - Windows installer and code signing (unsigned downloads trigger SmartScreen warnings).
 - Linux AppImage (the spec is shared; the code already handles PyInstaller's `LD_LIBRARY_PATH`).
 - An app icon.
+
+## Licenses
+
+`THIRD_PARTY_NOTICES.md` lists the models and software SweScribe uses and their licenses. The build copies it next to
+the app (it is shown under Settings → About) and puts the license texts of all bundled Python packages into a
+`licenses` folder (`swescribe.spec`; the CI adds uv's license texts). Update the notices when you add a dependency
+or change the models. SweScribe's own license is not set yet: add a `LICENSE` file for it.
