@@ -237,6 +237,16 @@ def nemo_python() -> Path:
     return env / "Scripts" / "python.exe" if sys.platform == "win32" else env / "bin" / "python"
 
 
+def worker_command(*args: str) -> list[str]:
+    """Command that runs nemo_worker.py with the NeMo environment's Python.
+
+    -I (isolated mode) keeps the script's own folder off sys.path. In a packaged app that folder holds the app's
+    copies of onnxruntime, numpy, ..., which would otherwise shadow the NeMo environment's packages
+    ("cannot import 'InferenceSession' from 'onnxruntime' (unknown location)").
+    """
+    return [str(nemo_python()), "-I", "-X", "utf8", str(resource_path("nemo_worker.py")), *args]
+
+
 def child_env() -> dict:
     """Environment for the programs we start (uv, the NeMo worker)."""
     env = os.environ.copy()
@@ -350,7 +360,7 @@ def check_nemo() -> EngineStatus:
             "Click the install button to set it up automatically (a few GB; PyTorch is matched to your GPU driver).",
             fix="install",
         )
-    cmd = [str(python), str(resource_path("nemo_worker.py")), "--check"]
+    cmd = worker_command("--check")
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=180, env=child_env(), **NO_WINDOW)
         info = read_frame(io.BytesIO(proc.stdout))
@@ -586,7 +596,7 @@ def load_nemo() -> NemoRecognizer:
         raise RuntimeError("NeMo is not installed.")
     log_path = app_data_dir() / "nemo-worker.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [str(python), str(resource_path("nemo_worker.py")), "--serve", NEMO_MODEL_NAME]
+    cmd = worker_command("--serve", NEMO_MODEL_NAME)
     with open(log_path, "wb") as log:
         proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=child_env(), **NO_WINDOW
